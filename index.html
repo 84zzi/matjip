@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="전국 맛집 10,960곳 오프라인 검색기 (2026.12.29 기준)">
 <title>🍜 전국 맛집 10,960곳 검색기</title>
+<script>if(location.hostname==='84zzi.github.io')document.documentElement.classList.add('is-web-host');</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8D%9C%3C/text%3E%3C/svg%3E">
 <style>
 :root{
@@ -134,6 +135,13 @@ a{color:var(--accent)}
 }
 .hdr-web-btn:hover{background:var(--naver-hover); color:#fff}
 .hdr-web-btn:active{transform:scale(.98)}
+/* GitHub Pages 웹 호스트에서 열었을 때는 「🌐 웹에서 열기」 버튼을 깜빡임 없이 숨김 — 미니앱·로컬 파일에서만 표시 */
+.is-web-host .hdr-web-btn{display:none !important}
+.is-web-host .top-actions{display:none}
+.is-web-host .topbar-inner{grid-template-columns:minmax(0,1fr); grid-template-areas:"brand" "search"}
+@media (min-width:960px){
+  .is-web-host .topbar-inner{grid-template-columns:auto minmax(0,1fr); grid-template-areas:"brand search"; gap:22px; padding:11px 22px}
+}
 
 .search-box{
   grid-area:search; position:relative; display:flex; align-items:center;
