@@ -745,6 +745,7 @@ const GUIDE = {"title":"전국 맛집","subtitle":"통합 목록  •  5007행  
 const TOTAL = DATA.length;
 const PAGE = 60;
 const LS_KEY = 'matjip_v1_user';
+const NAV_KEY = 'matjip_v1_nav';   // sessionStorage — 검색·필터·정렬·내 위치·스크롤 등 화면 상태(탭 임시). localStorage(matjip_v1_user)와 별개
 
 const TOGGLE_KEYS = ['fav','visited','dual','parking','open','fam','date','check'];
 const TOGGLES = [
@@ -1020,6 +1021,10 @@ const state = {
 let currentResults = [];
 let detailIdx = -1;
 let noteTimer = null;
+let navTimer = null;          // sessionStorage 저장 디바운스
+let restoreScrollY = 0;       // 새로고침·복귀 때 되돌릴 스크롤 위치
+let suppressPop = 0;          // 우리가 직접 부른 history.back()의 popstate를 무시하기 위한 카운터
+let modalHistoryOpen = false; // 모달용 히스토리 엔트리({matjipModal:true})가 아직 스택에 있는지
 
 /* ===== 내 위치 · 거리 ===== */
 const DIST_OPTS = [[500, '500m'], [1000, '1km'], [3000, '3km'], [5000, '5km']];
@@ -1359,6 +1364,8 @@ function render(resetLimit){
   renderGeoUI();
   renderToolbar();
   renderResults();
+  syncFilterHistory();
+  scheduleNavSave();
 }
 
 /* ===== 상세 모달 ===== */
@@ -1445,6 +1452,7 @@ function openDetail(i){
   m.setAttribute('aria-hidden', 'false');
   document.body.classList.add('no-scroll');
   m.querySelector('.modal-close').focus({ preventScroll: true });
+  pushModalHistory();   // 뒤로가기 → 탭 종료가 아니라 모달 닫기
 }
 function flushNote(){
   if (noteTimer) { clearTimeout(noteTimer); noteTimer = null; }
@@ -1453,13 +1461,20 @@ function flushNote(){
   const cur = (USER[detailIdx] && USER[detailIdx].note) || '';
   if (val !== cur) patchUser(detailIdx, { note: val });
 }
-function closeModal(id){
+function closeModal(id, opts){
   const m = document.getElementById(id);
   if (!m || !m.classList.contains('show')) return;
   if (id === 'detailModal') flushNote();
   m.classList.remove('show');
   m.setAttribute('aria-hidden', 'true');
   if (!document.querySelector('.overlay.show')) document.body.classList.remove('no-scroll');
+  // × · 바깥 클릭 · ESC로 직접 닫았을 때: 모달용 더미 엔트리를 history.back()으로 정리(무한 루프 방지용 suppressPop)
+  // 뒤로가기(popstate)로 닫힌 경우(opts.fromHistory)는 이미 엔트리가 빠졌으므로 history를 다시 건드리지 않는다.
+  if (!(opts && opts.fromHistory) && modalHistoryOpen) {
+    modalHistoryOpen = false;
+    suppressPop++;
+    try { history.back(); } catch (e) { suppressPop--; }
+  }
   if (id === 'detailModal') {
     detailIdx = -1;
     render(false);
@@ -1694,7 +1709,7 @@ document.querySelector('.view-toggle').addEventListener('click', function(e){
   state.view = b.dataset.view;
   render(false);
 });
-function resetFilters(){
+function resetFilters(opts){
   state.q = '';
   qInput.value = '';
   qClear.hidden = true;
@@ -1703,13 +1718,19 @@ function resetFilters(){
   state.cat = '';
   state.dist = '';
   TOGGLE_KEYS.forEach(function(k){ state.toggles[k] = false; });
+  state.limit = PAGE;
+  // render 안의 syncFilterHistory가 필터 가드 엔트리({matjipList:true})를 history.back()으로 정리한다.
   render(true);
+  clearNavState();   // sessionStorage(matjip_v1_nav)도 비움(방금 예약된 저장 포함)
+  if (window.scrollY || window.pageYOffset) { try { window.scrollTo(0, 0); } catch (e) {} }
+  clearNavState();   // 필터 초기화 → 저장된 화면 상태 비움(스크롤 이벤트로 예약된 저장까지 취소)
 }
 document.getElementById('resetBtn').addEventListener('click', resetFilters);
 document.getElementById('emptyReset').addEventListener('click', resetFilters);
 document.getElementById('moreBtn').addEventListener('click', function(){
   state.limit += PAGE;
   renderResults();
+  scheduleNavSave();
 });
 
 document.getElementById('results').addEventListener('click', function(e){
@@ -1798,6 +1819,7 @@ if (_btnGuide) _btnGuide.addEventListener('click', function(){
   m.classList.add('show'); m.setAttribute('aria-hidden', 'false');
   document.body.classList.add('no-scroll');
   m.querySelector('.modal-close').focus({ preventScroll: true });
+  pushModalHistory();
 });
 const _btnBackup = document.getElementById('btnBackup');
 if (_btnBackup) _btnBackup.addEventListener('click', function(){
@@ -1807,6 +1829,7 @@ if (_btnBackup) _btnBackup.addEventListener('click', function(){
   m.classList.add('show'); m.setAttribute('aria-hidden', 'false');
   document.body.classList.add('no-scroll');
   m.querySelector('.modal-close').focus({ preventScroll: true });
+  pushModalHistory();
 });
 document.getElementById('bkExport').addEventListener('click', downloadJson);
 document.getElementById('bkCopy').addEventListener('click', copyJson);
@@ -1846,10 +1869,122 @@ document.getElementById('bkWipe').addEventListener('click', function(){
   render(false);
 });
 
+/* ===== 뒤로가기(history) · 화면 상태 복원(sessionStorage) =====
+   - 상세 모달을 열면 history 엔트리({matjipModal:true})를 하나 쌓아, 뒤로가기로 탭이 닫히지 않고 모달만 닫히게 한다.
+   - 검색어·필터가 걸린 상태에서는 안전 가드 엔트리({matjipList:true})를 최초 1개만 쌓아, 뒤로가기 한 번으로 필터를 풀고 전체 목록으로 돌아온다.
+   - 아무것도 없는 초기 전체 목록에서는 엔트리를 쌓지 않아 뒤로가기로 정상 종료·이전 페이지 이동이 된다(무한 갇힘 없음).
+   - 검색어·지역·음식분류·정렬·보기·토글·내 위치·더 보기·스크롤 위치는 sessionStorage(matjip_v1_nav)에 저장해
+     새로고침·복귀 뒤에도 그대로 이어진다. localStorage(matjip_v1_user — 즐겨찾기·방문·별점·메모)는 건드리지 않는다. */
+function isFilterActive(){
+  return !!(String(state.q || '').trim() || state.sido !== '전체' || state.region || state.cat || state.dist ||
+    TOGGLE_KEYS.some(function(k){ return state.toggles[k]; }));
+}
+function navPayload(){
+  const tg = {};
+  TOGGLE_KEYS.forEach(function(k){ if (state.toggles[k]) tg[k] = true; });
+  return {
+    q: state.q, sido: state.sido, region: state.region, cat: state.cat,
+    dist: state.dist || '', sort: state.sort, view: state.view, toggles: tg, limit: state.limit,
+    geo: state.geo ? { lat: state.geo.lat, lng: state.geo.lng, acc: state.geo.acc || 0 } : null,
+    scrollY: Math.max(0, Math.round(window.scrollY || window.pageYOffset || 0))
+  };
+}
+function navEmpty(p){
+  return !String(p.q || '').trim() && p.sido === '전체' && !p.region && !p.cat && !p.dist && !p.geo &&
+    p.sort === 'default' && p.view === 'card' && p.limit === PAGE && !p.scrollY &&
+    !TOGGLE_KEYS.some(function(k){ return p.toggles[k]; });
+}
+function saveNavState(){
+  clearTimeout(navTimer); navTimer = null;
+  try {
+    const p = navPayload();
+    if (navEmpty(p)) sessionStorage.removeItem(NAV_KEY);
+    else sessionStorage.setItem(NAV_KEY, JSON.stringify(p));
+  } catch (e) {}
+}
+function scheduleNavSave(){
+  clearTimeout(navTimer);
+  navTimer = setTimeout(saveNavState, 120);
+}
+function clearNavState(){
+  clearTimeout(navTimer); navTimer = null;
+  try { sessionStorage.removeItem(NAV_KEY); } catch (e) {}
+}
+function restoreNavState(){
+  let p = null;
+  try { const raw = sessionStorage.getItem(NAV_KEY); if (raw) p = JSON.parse(raw); } catch (e) { p = null; }
+  if (!p || typeof p !== 'object') return false;
+  let any = false;
+  if (typeof p.q === 'string' && p.q.trim()) { state.q = p.q.slice(0, 200); qInput.value = state.q; qClear.hidden = false; any = true; }
+  if (typeof p.sido === 'string' && (p.sido === '전체' || SIDO_COUNTS[p.sido])) { state.sido = p.sido; if (p.sido !== '전체') any = true; }
+  if (typeof p.region === 'string' && p.region) { state.region = p.region; any = true; }
+  if (typeof p.cat === 'string' && p.cat) { state.cat = p.cat; any = true; }
+  if (p.toggles && typeof p.toggles === 'object') {
+    TOGGLE_KEYS.forEach(function(k){ if (p.toggles[k]) { state.toggles[k] = true; any = true; } });
+  }
+  if (['default','near','name','region','rating','price'].indexOf(p.sort) !== -1) { state.sort = p.sort; if (p.sort !== 'default') any = true; }
+  if (p.view === 'list' || p.view === 'card') state.view = p.view;
+  if (p.dist && DIST_OPTS.some(function(o){ return o[0] === p.dist; })) { state.dist = p.dist; any = true; }
+  if (p.geo && isFinite(p.geo.lat) && isFinite(p.geo.lng)) {
+    state.geo = { lat: +p.geo.lat, lng: +p.geo.lng, acc: +p.geo.acc || 0 };
+    computeGeoDistances(); any = true;
+  }
+  if (isFinite(p.limit) && p.limit >= PAGE) {
+    const lim = Math.min(PAGE * 100, Math.floor(p.limit / PAGE) * PAGE);
+    if (lim !== PAGE) { state.limit = lim; any = true; }
+  }
+  restoreScrollY = isFinite(p.scrollY) ? Math.max(0, Math.floor(p.scrollY)) : 0;
+  return any;
+}
+function pushModalHistory(){
+  if (modalHistoryOpen || suppressPop > 0) return;
+  try { history.pushState({ matjipModal: true }, ''); modalHistoryOpen = true; } catch (e) {}
+}
+function syncFilterHistory(){
+  if (suppressPop > 0) return;   // 우리가 부른 history.back()이 아직 처리되지 않음
+  const active = isFilterActive();
+  const inGuard = !!(history.state && history.state.matjipList);
+  if (active && !inGuard && !modalHistoryOpen) {
+    try { history.pushState({ matjipList: true }, ''); } catch (e) {}
+  } else if (!active && inGuard) {
+    suppressPop++;
+    try { history.back(); } catch (e) { suppressPop--; }
+  }
+}
+window.addEventListener('popstate', function(e){
+  if (suppressPop > 0) {   // 우리가 직접 부른 history.back()의 결과 → 무시
+    suppressPop--;
+    if (suppressPop === 0) syncFilterHistory();
+    return;
+  }
+  const st = e.state;
+  if (st && st.matjipModal) { modalHistoryOpen = true; return; }
+  const openModals = document.querySelectorAll('.overlay.show');
+  if (openModals.length) {   // 뒤로가기 → 열린 모달만 닫기(history는 이미 한 칸 빠졌으므로 건드리지 않음)
+    modalHistoryOpen = false;
+    for (let k = openModals.length - 1; k >= 0; k--) closeModal(openModals[k].id, { fromHistory: true });
+  }
+  modalHistoryOpen = false;
+  if (st && st.matjipList) return;   // 가드 엔트리 → 필터 유지
+  if (isFilterActive()) resetFilters({ fromHistory: true });   // 필터 해제 → 전체 목록 복귀
+});
+window.addEventListener('scroll', scheduleNavSave, { passive: true });
+window.addEventListener('pagehide', saveNavState);
+document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden') saveNavState(); });
+document.addEventListener('click', function(e){
+  // 네이버 지도 등 새 탭·외부 앱으로 나가기 직전에 현재 화면 상태를 저장
+  const a = e.target && e.target.closest ? e.target.closest('a[target="_blank"]') : null;
+  if (a) saveNavState();
+});
+
 /* ===== 시작 ===== */
 document.getElementById('totalBadge').textContent = fmt(TOTAL);
 renderGuide();
-render(true);
+restoreNavState();
+render(false);
+if (restoreScrollY > 0) {
+  setTimeout(function(){ try { window.scrollTo(0, restoreScrollY); } catch (e) {} }, 0);
+}
 
 /* 디버그·검증용 (읽기 전용) */
 window.__MATJIP__ = {
